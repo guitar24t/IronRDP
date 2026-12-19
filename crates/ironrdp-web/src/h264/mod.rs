@@ -110,6 +110,19 @@ pub(crate) fn now() -> MonotonicInstant {
     MonotonicInstant::from_millis(milliseconds as u64)
 }
 
+/// `VideoDecoder` `hardwareAcceleration` values, in order of preference.
+///
+/// Every picture is copied out of its `VideoFrame` into memory for the graphics pipeline, and reading
+/// one back from a hardware decoder costs more than decoding it in software: measured in Edge on
+/// Windows, 62 instead of 46 pictures per second at 1920x1080 and 17 instead of 12 at 3840x2160. So
+/// software decoding is asked for where the browser offers it, and the browser chooses otherwise.
+const ACCELERATIONS: [&str; 2] = ["prefer-software", "no-preference"];
+
+thread_local! {
+    /// The `hardwareAcceleration` [`supported_codec`] found the browser accepts, for every decoder.
+    static ACCELERATION: Cell<&'static str> = const { Cell::new("no-preference") };
+}
+
 /// The first codec string of [`CODECS`] the browser decodes, or `None` without WebCodecs or H.264 support.
 pub(crate) async fn supported_codec() -> Option<&'static str> {
     if !Reflect::has(&js_sys::global(), &JsValue::from_str("VideoDecoder")).unwrap_or(false) {
@@ -117,21 +130,26 @@ pub(crate) async fn supported_codec() -> Option<&'static str> {
         return None;
     }
     for codec in CODECS {
-        let config = Config {
-            codec: codec.to_owned(),
-            size: None,
-        };
-        let Ok(promise) = JsVideoDecoder::is_config_supported(&decoder_config(&config)) else {
-            continue;
-        };
-        let supported = JsFuture::from(promise)
-            .await
-            .ok()
-            .and_then(|support| Reflect::get(&support, &JsValue::from_str("supported")).ok())
-            .is_some_and(|supported| supported.is_truthy());
-        if supported {
-            info!(codec, "The browser decodes H.264 with WebCodecs");
-            return Some(codec);
+        for acceleration in ACCELERATIONS {
+            let config = Config {
+                codec: codec.to_owned(),
+                size: None,
+            };
+            let object = decoder_config(&config);
+            set(&object, "hardwareAcceleration", &JsValue::from_str(acceleration));
+            let Ok(promise) = JsVideoDecoder::is_config_supported(&object) else {
+                continue;
+            };
+            let supported = JsFuture::from(promise)
+                .await
+                .ok()
+                .and_then(|support| Reflect::get(&support, &JsValue::from_str("supported")).ok())
+                .is_some_and(|supported| supported.is_truthy());
+            if supported {
+                info!(codec, acceleration, "The browser decodes H.264 with WebCodecs");
+                ACCELERATION.with(|chosen| chosen.set(acceleration));
+                return Some(codec);
+            }
         }
     }
     info!("The browser's VideoDecoder supports no Constrained Baseline H.264; H.264 is off");
@@ -142,6 +160,11 @@ fn decoder_config(config: &Config) -> Object {
     let object = Object::new();
     set(&object, "codec", &JsValue::from_str(&config.codec));
     set(&object, "optimizeForLatency", &JsValue::TRUE);
+    set(
+        &object,
+        "hardwareAcceleration",
+        &JsValue::from_str(ACCELERATION.with(Cell::get)),
+    );
     if let Some((width, height)) = config.size {
         set(&object, "codedWidth", &JsValue::from(width));
         set(&object, "codedHeight", &JsValue::from(height));
@@ -772,5 +795,35 @@ impl H264Decoder for WebCodecsDecoder {
     // on macOS does, gets AVC444's main view painted as returned.
     fn submit_returns_yuv420(&self) -> bool {
         true
+    }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod acceleration_tests {
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+
+    #[wasm_bindgen_test]
+    fn decoders_are_configured_with_the_acceleration_the_probe_chose() {
+        // oracle: WebCodecs VideoDecoderConfig.hardwareAcceleration; the probe and every decoder must agree,
+        // or a decoder asks for what the browser was never asked to support.
+        let config = Config {
+            codec: CODECS[0].to_owned(),
+            size: Some((64, 32)),
+        };
+        let acceleration = |object: &Object| {
+            Reflect::get(object, &JsValue::from_str("hardwareAcceleration"))
+                .ok()
+                .and_then(|value| value.as_string())
+        };
+        assert_eq!(acceleration(&decoder_config(&config)).as_deref(), Some("no-preference"));
+        ACCELERATION.with(|chosen| chosen.set(ACCELERATIONS[0]));
+        assert_eq!(
+            acceleration(&decoder_config(&config)).as_deref(),
+            Some("prefer-software")
+        );
+        ACCELERATION.with(|chosen| chosen.set("no-preference"));
+        assert_eq!(ACCELERATIONS, ["prefer-software", "no-preference"], "software first");
     }
 }
