@@ -125,6 +125,8 @@ struct SessionBuilderInner {
     rail_windows_callback: Option<js_sys::Function>,
     rail_execute_result_callback: Option<js_sys::Function>,
     audio_playback_callback: Option<js_sys::Function>,
+    // Set by the `audio_codecs` extension: compressed formats the page decodes itself (`crate::audio`).
+    audio_codecs: Vec<String>,
     camera_callback: Option<js_sys::Function>,
     camera_name: Option<String>,
     camera_h264: bool,
@@ -186,6 +188,7 @@ impl Default for SessionBuilderInner {
 
             use_display_control: false,
             audio_playback_callback: None,
+            audio_codecs: Vec::new(),
             camera_callback: None,
             camera_name: None,
             camera_h264: false,
@@ -383,6 +386,22 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             |audio_playback: JsValue| {
                 // A function receiving the audio (see audio::to_js); anything else turns playback off.
                 self.0.borrow_mut().audio_playback_callback = audio_playback.dyn_into::<js_sys::Function>().ok();
+            };
+            |audio_codecs: JsValue| {
+                // Names of the compressed formats the page decodes itself; anything else is ignored.
+                const MAX_CODECS: usize = 8;
+                let codecs = js_sys::try_iter(&audio_codecs)
+                    .ok()
+                    .flatten()
+                    .map(|codecs| {
+                        codecs
+                            .take(MAX_CODECS)
+                            .filter_map(|codec| codec.ok()?.as_string())
+                            .filter(|codec| codec.len() <= 16)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.0.borrow_mut().audio_codecs = codecs;
             };
             |camera: JsValue| {
                 // A function told when to capture (see camera::to_js); anything else turns the camera off.
@@ -695,6 +714,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
         // Audio playback (RDPSND) when a callback takes the audio.
         let audio_playback_callback = self.0.borrow().audio_playback_callback.clone();
+        let audio_codecs = self.0.borrow().audio_codecs.clone();
         config.audio_playback_mode = Some(if audio_playback_callback.is_some() {
             connector::AudioPlaybackMode::Client
         } else {
@@ -863,6 +883,11 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             None
         };
 
+        let audio_backend = audio_playback_callback
+            .is_some()
+            .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone()).with_page_codecs(&audio_codecs));
+        let audio_latency = audio_backend.as_ref().map(crate::audio::WasmAudioBackend::latency);
+
         let (connection_result, ws, leftover) = Box::pin(connect(ConnectParams {
             ws,
             config,
@@ -879,9 +904,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             computer_name: client_name.clone(),
             use_display_control,
             held_layout: held_layout.clone(),
-            audio_backend: audio_playback_callback
-                .is_some()
-                .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone())),
+            audio_backend,
             camera_channels,
             legacy_graphics,
             h264: h264.map(|codec| (codec, input_events_tx.clone())),
@@ -907,6 +930,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             set_cursor_style_callback,
             set_cursor_style_callback_context,
             audio_playback_callback,
+            audio_latency,
             camera_callback,
             camera,
             monitor_layout_callback,
@@ -1079,6 +1103,8 @@ pub(crate) struct Session {
     set_cursor_style_callback: js_sys::Function,
     set_cursor_style_callback_context: JsValue,
     audio_playback_callback: Option<js_sys::Function>,
+    /// Where the milliseconds of audio the page reports queued go, for the Wave Confirm PDUs.
+    audio_latency: Option<crate::audio::PlaybackLatency>,
     camera_callback: Option<js_sys::Function>,
     /// Takes the frames JS pushes with `camera_sample`, when the camera is on.
     camera: Option<crate::camera::CameraSink>,
@@ -1664,8 +1690,13 @@ impl iron_remote_desktop::Session for Session {
                         }
                         RdpInputEvent::Audio(message) => {
                             if let Some(callback) = &self.audio_playback_callback {
-                                if let Err(error) = callback.call1(&JsValue::NULL, &crate::audio::to_js(message)) {
-                                    warn!(?error, "Audio playback callback failed");
+                                match callback.call1(&JsValue::NULL, &crate::audio::to_js(message)) {
+                                    Ok(queued_ms) => {
+                                        if let Some(latency) = &self.audio_latency {
+                                            latency.store(&queued_ms);
+                                        }
+                                    }
+                                    Err(error) => warn!(?error, "Audio playback callback failed"),
                                 }
                             }
                             Vec::new()
@@ -2993,7 +3024,8 @@ fn attach_audio_and_printer_channels(
     // browser when changing this setup to check server interoperability and callback delivery.
     let audio = audio_backend.is_some();
     if let Some(audio_backend) = audio_backend {
-        connector.attach_static_channel(Rdpsnd::new(Box::new(audio_backend)));
+        // The clock measures how long each block was held, which the Wave Confirm PDUs report.
+        connector.attach_static_channel(Rdpsnd::new(Box::new(audio_backend)).with_clock(crate::audio::clock()));
         // Windows servers require RDPDR to be advertised before sending RDPSND traffic
         // (MS-RDPEA Appendix A<1>); without a printer, advertise it without any devices.
         // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/deaaab30-d4d6-473e-ac56-3f76c4f6fb24#Appendix_A_1

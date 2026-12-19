@@ -131,19 +131,28 @@ The embedding application owns playback, scheduling, and audio resources.
 
 The callback receives these message shapes.
 
-| Message                                        | Fields                                                                                                                           |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `{ type: 'wave', sampleRate, channels, data }` | `sampleRate` is in Hz; `channels` is the channel count; `data` is a `Uint8Array` of interleaved signed 16-bit little-endian PCM. |
-| `{ type: 'volume', left, right }`              | Each number is the corresponding raw SNDVOL channel value divided by 65535, ranging from 0 (silence) to 1 (full volume).         |
-| `{ type: 'close' }`                            | Playback closed or format negotiation started, including the initial negotiation before any wave.                                |
+| Message                                                  | Fields                                                                                                                                                                                  |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `{ type: 'wave', sampleRate, channels, data }`           | `sampleRate` is in Hz; `channels` is the channel count; `data` is a `Uint8Array` of interleaved signed 16-bit little-endian PCM.                                                        |
+| `{ type: 'encoded', codec, sampleRate, channels, data }` | One frame of a format listed with `audioCodecs`, for the application to decode: `codec` is `'aac'` (AAC-LC, raw frames without an AudioSpecificConfig, as Windows sends them, or ADTS). |
+| `{ type: 'volume', left, right }`                        | Each number is the corresponding raw SNDVOL channel value divided by 65535, ranging from 0 (silence) to 1 (full volume).                                                                |
+| `{ type: 'close' }`                                      | Playback closed or format negotiation started, including the initial negotiation before any wave.                                                                                       |
 
 The volume numbers preserve the protocol's logarithmic level scale, as specified by [MS-RDPEA §2.2.4.1 Volume PDU] and [§2.2.2.2 Client Audio Formats and Version PDU].
 They are not linear amplitude gains; mapping them to a playback API is the embedding application's responsibility.
-The extension advertises stereo 16-bit PCM at 48,000, 44,100, and 22,050 Hz in that preference order.
+Compressed sound is preferred, and only the best kind of format the server offers is advertised:
+AAC when the application lists it with `audioCodecs(['aac'])` (about 100 kbit/s from Windows, handed over as `encoded` messages);
+otherwise stereo MS or IMA ADPCM at 32 kHz or more, decoded into `wave` messages (a quarter of PCM's size on the wire);
+otherwise stereo 16-bit PCM at 48,000, 44,100, and 22,050 Hz in that preference order;
+and low-quality formats (G.711, mono or low-rate ADPCM), decoded into `wave` messages, only when the server offers nothing else.
+
+The callback may return the number of milliseconds of audio it has queued.
+The client reports it in its Wave Confirm PDUs ([MS-RDPEA §3.2.5.2.1.6]), with how long each block was held, so the server can keep sound in step with the picture.
 
 A `close` message can arrive while the application has no active playback and again during renegotiation.
 It does not mean the RDP session ended, and subsequent wave messages can resume playback.
 
+[MS-RDPEA §3.2.5.2.1.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 [MS-RDPEA §2.2.4.1 Volume PDU]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/d13a7930-00cc-4cdb-a17d-7bda00f6edb7
 [§2.2.2.2 Client Audio Formats and Version PDU]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/d58d4d57-cb36-453a-866f-86beacc6d79b
 

@@ -88,14 +88,31 @@ export function credentialsCallback(
     return new Extension('credentials_callback', callback);
 }
 
+/** A message to the `audioPlayback` callback; see README.md, Audio playback. */
+export type AudioPlaybackMessage =
+    | { type: 'wave'; sampleRate: number; channels: number; data: Uint8Array }
+    | { type: 'encoded'; codec: 'aac'; sampleRate: number; channels: number; data: Uint8Array }
+    | { type: 'volume'; left: number; right: number }
+    | { type: 'close' };
+
 /**
  * Receives the remote desktop's audio through the callback described in README.md, Audio playback.
  * Wave messages contain interleaved 16-bit little-endian PCM in a Uint8Array.
+ * Encoded messages contain one frame of a format listed with `audioCodecs`, for the page to decode.
  * Volume messages contain normalized logarithmic protocol levels, not linear amplitude gains.
  * Close messages also precede initial format negotiation and renegotiation; later waves can follow.
+ * The callback may return the milliseconds of audio it has queued, which the server uses to keep sound in step.
  */
-export function audioPlayback(callback: (message: unknown) => void): Extension {
+export function audioPlayback(callback: (message: AudioPlaybackMessage) => number | void): Extension {
     return new Extension('audio_playback', callback);
+}
+
+/**
+ * Compressed audio formats the `audioPlayback` callback decodes itself, preferred over the others when the server
+ * offers them: `'aac'` (AAC-LC, as raw frames or ADTS).
+ */
+export function audioCodecs(codecs: string[]): Extension {
+    return new Extension('audio_codecs', codecs);
 }
 
 /**
