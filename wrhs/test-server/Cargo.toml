@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
-ironrdp-server = { path = "../../crates/ironrdp-server", default-features = false, features = ["egfx", "helper"] }
+ironrdp-server = { path = "../../crates/ironrdp-server", default-features = false, features = ["egfx", "helper", "rustls-ring"] }
 ironrdp-egfx = { path = "../../crates/ironrdp-egfx", features = ["openh264-bundled"] }
 ironrdp-dvc = { path = "../../crates/ironrdp-dvc" }
 ironrdp-svc = { path = "../../crates/ironrdp-svc" }
