@@ -242,9 +242,7 @@ impl Yuv420Frame {
             let (Some(y), Some(u), Some(v)) = (self.luma_row(row), self.u_row(row / 2), self.v_row(row / 2)) else {
                 break;
             };
-            for (col, &y) in y.iter().enumerate() {
-                rgba.extend_from_slice(&crate::avc444::yuv_to_rgba(y, u[col / 2], v[col / 2]));
-            }
+            row_to_rgba(y, u, v, 0, y.len(), &mut rgba);
         }
         DecodedFrame::new(rgba, u32::from(self.width), u32::from(self.height))
     }
@@ -264,9 +262,7 @@ impl Yuv420Frame {
             let (Some(y), Some(u), Some(v)) = (self.luma_row(row), self.u_row(row / 2), self.v_row(row / 2)) else {
                 break;
             };
-            for col in left..right {
-                rgba.extend_from_slice(&crate::avc444::yuv_to_rgba(y[col], u[col / 2], v[col / 2]));
-            }
+            row_to_rgba(y, u, v, left, right, &mut rgba);
         }
         rgba
     }
@@ -275,6 +271,117 @@ impl Yuv420Frame {
     pub fn allocated_bytes(&self) -> usize {
         self.y.len() + self.u.len() + self.v.len()
     }
+}
+
+/// Appends the RGBA of luma columns `left..right` of a row, whose chroma rows (half as wide) are `u`
+/// and `v`, with [`crate::avc444::yuv_to_rgba`].
+///
+/// Where WebAssembly SIMD is enabled, 16 pixels are converted at a time; a browser client spends much
+/// of its time here at 4K, converting each H.264 picture.
+fn row_to_rgba(y: &[u8], u: &[u8], v: &[u8], left: usize, right: usize, out: &mut Vec<u8>) {
+    let scalar = |col: usize, out: &mut Vec<u8>| {
+        out.extend_from_slice(&crate::avc444::yuv_to_rgba(y[col], u[col / 2], v[col / 2]));
+    };
+    let mut col = left;
+    // The SIMD blocks start on a chroma sample's first pixel.
+    if col % 2 == 1 && col < right {
+        scalar(col, out);
+        col += 1;
+    }
+    col = row_to_rgba_simd(y, u, v, col, right, out);
+    for col in col..right {
+        scalar(col, out);
+    }
+}
+
+/// Converts blocks of 16 pixels of a row from `start` (even) for as long as whole blocks fit before
+/// `end` with WebAssembly SIMD, appending them to `out`, and returns where it stopped.
+///
+/// Bit-exact with [`crate::avc444::yuv_to_rgba`]: since `256 * y` is a multiple of 256,
+/// `(256 * y + k) >> 8 == y + (k >> 8)`, so each chroma term is computed once per chroma sample
+/// (in 32-bit lanes), added to the luma in 16-bit lanes, and the saturating narrow to `u8` is the
+/// same clamp to 0..=255.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn row_to_rgba_simd(y: &[u8], u: &[u8], v: &[u8], start: usize, end: usize, out: &mut Vec<u8>) -> usize {
+    use core::arch::wasm32::*;
+
+    // `(ka * a + kb * b) >> 8` for 8 chroma samples, in 32-bit lanes, narrowed back to 16 bits
+    // (the results lie within -256..=256).
+    fn term(a: v128, ka: i32, b: v128, kb: i32) -> v128 {
+        let (ka, kb) = (i32x4_splat(ka), i32x4_splat(kb));
+        let low = i32x4_add(
+            i32x4_mul(i32x4_extend_low_i16x8(a), ka),
+            i32x4_mul(i32x4_extend_low_i16x8(b), kb),
+        );
+        let high = i32x4_add(
+            i32x4_mul(i32x4_extend_high_i16x8(a), ka),
+            i32x4_mul(i32x4_extend_high_i16x8(b), kb),
+        );
+        i16x8_narrow_i32x4(i32x4_shr(low, 8), i32x4_shr(high, 8))
+    }
+
+    let mut px = start;
+    let mut pixels = [0u8; 64];
+    while px + 16 <= end {
+        let c = px / 2;
+        let (Some(y), Some(u), Some(v)) = (y.get(px..px + 16), u.get(c..c + 8), v.get(c..c + 8)) else {
+            break;
+        };
+        let mut u8s = [0u8; 16];
+        let mut v8s = [0u8; 16];
+        u8s[..8].copy_from_slice(u);
+        v8s[..8].copy_from_slice(v);
+        // SAFETY: each slice is exactly 16 bytes long, and v128_load reads 16 bytes without
+        // alignment requirements.
+        let (y, u, v) = unsafe {
+            (
+                v128_load(y.as_ptr().cast()),
+                v128_load(u8s.as_ptr().cast()),
+                v128_load(v8s.as_ptr().cast()),
+            )
+        };
+        let center = i16x8_splat(128);
+        let u = i16x8_sub(u16x8_extend_low_u8x16(u), center);
+        let v = i16x8_sub(u16x8_extend_low_u8x16(v), center);
+        // The chroma terms of red, green and blue.
+        let (red, green, blue) = (term(v, 403, u, 0), term(u, -48, v, -120), term(u, 475, v, 0));
+
+        // Each chroma sample serves two neighbouring pixels.
+        let channel = |term: v128| {
+            let low = i16x8_shuffle::<0, 0, 1, 1, 2, 2, 3, 3>(term, term);
+            let high = i16x8_shuffle::<4, 4, 5, 5, 6, 6, 7, 7>(term, term);
+            u8x16_narrow_i16x8(
+                i16x8_add(u16x8_extend_low_u8x16(y), low),
+                i16x8_add(u16x8_extend_high_u8x16(y), high),
+            )
+        };
+        let (r, g, b, a) = (channel(red), channel(green), channel(blue), u8x16_splat(0xFF));
+
+        // Interleave into R G B A per pixel.
+        let rg_low = u8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r, g);
+        let rg_high = u8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(r, g);
+        let ba_low = u8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(b, a);
+        let ba_high = u8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(b, a);
+        let quarters = [
+            i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg_low, ba_low),
+            i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg_low, ba_low),
+            i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg_high, ba_high),
+            i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg_high, ba_high),
+        ];
+        for (chunk, quarter) in pixels.chunks_exact_mut(16).zip(quarters) {
+            // SAFETY: `chunk` is exactly 16 bytes long, and v128_store writes 16 bytes without
+            // alignment requirements.
+            unsafe { v128_store(chunk.as_mut_ptr().cast(), quarter) };
+        }
+        out.extend_from_slice(&pixels);
+        px += 16;
+    }
+    px
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn row_to_rgba_simd(_y: &[u8], _u: &[u8], _v: &[u8], start: usize, _end: usize, _out: &mut Vec<u8>) -> usize {
+    start
 }
 
 impl fmt::Debug for Yuv420Frame {
@@ -748,3 +855,82 @@ mod openh264_impl {
 
 #[cfg(feature = "openh264")]
 pub use openh264_impl::OpenH264Decoder;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The conversions give exactly what the per-pixel transform gives: odd sizes, padded strides,
+    /// regions starting on odd columns, and widths with and without a remainder after the 16-pixel
+    /// SIMD blocks. Run on `wasm32-wasip1` with `-C target-feature=+simd128` to cover the SIMD path.
+    #[test]
+    fn conversions_match_the_per_pixel_transform() {
+        let sizes = [
+            (1u16, 1u16, 1usize, 1usize),
+            (5, 3, 8, 4),
+            (16, 2, 16, 8),
+            (37, 5, 40, 20),
+            (64, 4, 64, 32),
+            (33, 3, 48, 24),
+        ];
+        let mut seed = 0x1234_5678u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed.to_le_bytes()[3]
+        };
+        for (width, height, luma_stride, chroma_stride) in sizes {
+            let (w, h) = (usize::from(width), usize::from(height));
+            let ch = h.div_ceil(2);
+            let mut y: Vec<u8> = core::iter::repeat_with(&mut next).take(luma_stride * h).collect();
+            let mut u: Vec<u8> = core::iter::repeat_with(&mut next).take(chroma_stride * ch).collect();
+            let mut v: Vec<u8> = core::iter::repeat_with(&mut next).take(chroma_stride * ch).collect();
+            // The extremes of every channel, where the clamps act.
+            let (last_y, last_c) = (y.len() - 1, u.len() - 1);
+            for (i, value) in [0u8, 255, 0, 255, 128].into_iter().enumerate() {
+                y[i.min(last_y)] = value;
+                u[i.min(last_c)] = 255 - value;
+                v[i.min(last_c)] = value;
+            }
+            let frame = Yuv420Frame::new(
+                width,
+                height,
+                y.clone(),
+                luma_stride,
+                u.clone(),
+                v.clone(),
+                chroma_stride,
+            )
+            .expect("valid planes");
+            let expected = |left: usize, top: usize, right: usize, bottom: usize| {
+                let mut rgba = Vec::new();
+                for row in top..bottom {
+                    for col in left..right {
+                        let chroma = (row / 2) * chroma_stride + col / 2;
+                        rgba.extend_from_slice(&crate::avc444::yuv_to_rgba(
+                            y[row * luma_stride + col],
+                            u[chroma],
+                            v[chroma],
+                        ));
+                    }
+                }
+                rgba
+            };
+
+            assert_eq!(frame.to_rgba().data(), expected(0, 0, w, h), "{width}x{height}");
+            for (left, top) in [(0, 0), (1, 0), (3, 1), (w / 2, h / 2)] {
+                let (left, top) = (left.min(w - 1), top.min(h - 1));
+                let region = ExclusiveRectangle {
+                    left: u16::try_from(left).expect("fits"),
+                    top: u16::try_from(top).expect("fits"),
+                    right: width,
+                    bottom: height,
+                };
+                assert_eq!(
+                    frame.region_to_rgba(&region),
+                    expected(left, top, w, h),
+                    "{width}x{height} from ({left}, {top})"
+                );
+            }
+        }
+    }
+}
